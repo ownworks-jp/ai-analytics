@@ -61,8 +61,7 @@ http://localhost:8080/join を開き、`SETUP_CODE` の値と `ADMIN_EMAILS` の
 WindowsでClaude Codeを使っている人は、`powershell -ExecutionPolicy Bypass -File run-local.ps1` で、自分だけの試運転ができる。ほかの動かし方は [動かし方と設定](docs/setup.md)。
 
 ## いまの状態
-試作の段階で、実際の業務での利用や、答えの正答率の測定はまだ。手元では自動テストを通している。Cloud Run、BigQuery、Firestoreは架空データで一部だけ確かめた。
-使う前に [限界と、まだ確かめていないこと](docs/limits.md) を読んでほしい。
+手元では自動テストを通している。Cloud Run、BigQuery、Firestoreは架空データで一部を確かめた。確かめた範囲は [限界と、まだ確かめていないこと](docs/limits.md) にまとめている。
 
 ## くわしい説明
 | 文書 | 内容 |
