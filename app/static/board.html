@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ダッシュボード | AI分析</title><link rel="stylesheet" href="/assets/style.css"></head>
+<body>
+<header><h1>AI分析</h1></header>
+<main id="page"></main>
+<script src="/assets/vendor/echarts-6.1.0.common.min.js"></script>
+<script src="/assets/lang.js"></script>
+<script src="/assets/common.js"></script>
+<script src="/assets/chart.js"></script>
+<script>
+const page = document.querySelector('#page'), id = location.pathname.split('/')[2] || '';
+let board = null, me = null, panel = '';  // panel は開いている設定（共有か定期更新）
+const working = text => el('div', {className: 'card working', ariaLive: 'polite'}, el('div', {className: 'now', textContent: text}));
+const warn = text => el('div', {className: 'warn', role: 'alert', textContent: text});
+
+function askForm(label, placeholder, send) {
+  const text = el('textarea', {maxLength: 500, required: true, rows: 2, ariaLabel: label, placeholder}), model = modelPicker(me);
+  const form = el('form', {id: 'ask'}, text, model, el('button', {className: 'main', textContent: L`送る`}));
+  form.onsubmit = e => { e.preventDefault(); if (text.value.trim()) send({text: text.value.trim(), model: model.value || null}); };
+  text.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } };
+  return form;
+}
+
+// 新しく作る
+function start(error, before = '') {
+  page.className = '';
+  const form = askForm(L`作りたいダッシュボード`, L`例: 家電の担当として、毎朝、店舗ごとの売上と欠品を見たい`, async body => {
+    page.replaceChildren(el('h2', {className: 'asked', textContent: body.text}), working(L`構成を考え、使えるマートがあるか確かめています`));
+    try { const made = await api('/api/boards', body); location.replace('/board/' + made.id); }
+    catch (e) { start(e.message, body.text); }
+  });
+  if (me.nothing) { page.replaceChildren(warn(tr(me.nothing))); return; }
+  const text = form.querySelector('textarea');
+  text.value = before;
+  const samples = [L`売上の状況を毎朝確認したい`, L`在庫と欠品を店舗ごとに見張りたい`, L`オンラインの訪問と購入の動きを見たい`];
+  page.replaceChildren(el('div', {className: 'home'}, el('h2', {textContent: L`どういうダッシュボードを作りますか？`}), error ? warn(error) : '', form,
+    el('p', {className: 'sub', textContent: L`誰が何を判断するために見るかを書くと、合った構成になります。作る前に、構成を文章で確認します。`}),
+    el('h3', {textContent: L`例`}), el('ul', {className: 'starters'}, ...samples.map(t => el('li', {}, el('button', {type: 'button', className: 'example', textContent: t,
+      onclick: () => { text.value = t; text.focus(); }}))))));
+  text.focus();
+}
+
+const editor = () => board.editable;
+let changed = [];  // 今の操作で変わった部品
+async function act(action, body, text) {
+  const spot = document.querySelector('#top'), look = p => JSON.stringify([p.title, p.sql, p.chart, p.wide]), before = new Map((board.panels).map(p => [p.id, look(p)]));
+  if (text) { spot.replaceChildren(working(text)); spot.scrollIntoView({block: 'nearest'}); }
+  document.querySelectorAll('main button, main textarea').forEach(x => { x.disabled = true; });
+  try { board = await api(`/api/boards/${board.id}/${action}`, body || {}); }
+  catch (e) { changed = []; show(); document.querySelector('#top').prepend(e.ask ? askBox(e.ask, () => act(action, {...body, sure: true}, text)) : warn(e.message)); document.querySelector('#top').scrollIntoView({block: 'center'}); return; }
+  // 直しの依頼は、そのまま反映まで進める。元に戻せるので、確かめるのは大きな変更だけ
+  if (action === 'talk' && small(board)) { show(); return act('build', {model: body.model, auto: true}, board.pending.message + ' ' + L`いま直しています。1〜2分かかることがあります`); }
+  changed = ['talk', 'build', 'undo'].includes(action) && before.size ? board.panels.filter(p => before.get(p.id) !== look(p)).map(p => p.id) : [];
+  show();
+  const next = action === 'talk' || action === 'build' ? document.querySelector('.changed') || document.querySelector('#top > .outline') : null;
+  next?.scrollIntoView({block: 'center'});
+}
+const small = b => b.panels.length && b.pending && !b.talk.at(-1)?.choices?.length && !b.pending.marts.length && b.pending.items.length <= 3 && b.talk.at(-1)?.reply === b.pending.message;
+
+function outline(p) {
+  const some = board.panels.length > 0, used = p.checked.filter(c => c.enough), short = p.checked.filter(c => !c.enough);
+  const verb = {追加: L`足す`, 変更: L`変える`, 削除: L`外す`}, checks = p.items.map(i => el('input', {type: 'checkbox', checked: !i.later}));
+  const build = el('button', {type: 'button', className: 'main', onclick: () => { const last = localStorage.getItem('model');
+    act('build', {model: me.models.some(m => m.id === last) ? last : null, items: checks.flatMap((c, n) => c.checked ? [n] : [])}, L`部品を作り、正しく動くか確かめています。1〜2分かかることがあります`); }});
+  const count = () => { const n = checks.filter(c => c.checked).length; build.disabled = !n; build.textContent = some ? L`選んだ${n}つの変更をする` : L`選んだ${n}つを作る`; };
+  checks.forEach(c => { c.onchange = count; }); count();
+  // 直したい部品の名前を会話の欄に入れ、続きを書くだけにする
+  const fix = i => { const box = document.querySelector('.talk textarea'); box.value = L`「${i.title}」は、`; box.focus(); };
+  const rows = later => { const found = p.items.flatMap((i, n) => !!i.later === later ? [el('li', {}, el('label', {}, checks[n], el('b', {textContent: i.title}), el('span', {textContent: i.shows})),
+    el('span', {className: 'tag', textContent: some ? `${verb[i.action]}・${tr(i.form)}` : tr(i.form)}), el('button', {type: 'button', className: 'link', textContent: L`直す`, ariaLabel: i.title + L`を直す`, onclick: () => fix(i)}))] : []);
+    return found.length ? el('ul', {className: 'items'}, ...found) : null; };
+  const more = rows(true);
+  return el('section', {className: 'card outline'}, el('h3', {textContent: some ? L`この変更をしてよいですか？` : L`まず、これを作ります。よいですか？`}), el('p', {textContent: p.message}),
+    rows(false), more ? el('div', {}, el('h4', {textContent: L`足すなら`}), more) : null,
+    p.conditions.length ? el('div', {}, el('h4', {textContent: L`共通の条件`}), conditionList(p.conditions)) : null,
+    used.length || short.length || p.marts.length ? el('details', {}, el('summary', {textContent: L`マート（集計を済ませた共通の表）: ` + [used.length ? L`今ある${used.length}つを使う` : '', p.marts.length ? L`新しく${p.marts.length}つ作る` : '', !used.length && !p.marts.length ? L`使わない` : ''].filter(Boolean).join(L`、`)}), el('ul', {className: 'conditions'},
+      ...used.map(c => el('li', {}, el('span', {className: 'tag', textContent: L`今あるものを使う`}), ' ', el('code', {textContent: c.name}), ` ${c.reason}`)),
+      ...short.map(c => el('li', {className: 'sub'}, L`使わない `, el('code', {textContent: c.name}), ` ${c.reason}`)),
+      ...p.marts.map(m => el('li', {}, el('span', {className: 'tag new', textContent: L`新しく作る`}), ' ', el('code', {textContent: m.name}), ` ${m.description}`, el('div', {className: 'sub', textContent: L`理由: ` + m.reason}))))) : null,
+    el('div', {className: 'row'}, build, el('button', {type: 'button', textContent: L`やめる`, onclick: () => act('cancel')}), el('span', {className: 'sub', textContent: L`いらないものはチェックを外してください。作ったあとでも足せます。`})));
+}
+// 大まかな要望には、先に1つだけ質問する
+function question(t) {
+  const send = text => { const last = localStorage.getItem('model'); act('talk', {text, model: me.models.some(m => m.id === last) ? last : null}, L`構成を考え、使えるマートがあるか確かめています`); };
+  return el('section', {className: 'card outline'}, el('h3', {textContent: t.reply}), el('ul', {className: 'starters'}, ...t.choices.map(c => el('li', {}, el('button', {type: 'button', className: 'example', textContent: c, onclick: () => send(c)})))),
+    el('p', {className: 'sub', textContent: L`ほかの答えは、右の会話に書いてください。`}));
+}
+
+const unitOf = name => (/[（(]([^（）()]{1,4})[）)]$/.exec(name) || [])[1] || '', plainName = name => name.replace(/[（(][^（）()]{1,4}[）)]$/, '');
+function value(name, v) {
+  if (typeof v !== 'number') return v ?? L`データなし`;
+  return (/増減|差/.test(name) && v > 0 ? '+' : '') + v.toLocaleString('ja-JP', {maximumFractionDigits: 2}) + unitOf(name);
+}
+const isTile = p => p.result && p.result.rows.length === 1 && typeof p.result.rows[0][0] === 'number' && p.result.columns.length <= 4;
+function notes(p) {
+  return [...(p.failed ? [el('p', {className: 'flag', textContent: p.result ? L`新しい集計に失敗したため、前の結果です。` : L`集計できませんでした。会話で「作り直して」と頼むと直せます。`})] : []),
+    ...(p.issues?.length ? [warnBox(p.issues)] : []),
+    el('details', {}, el('summary', {textContent: L`条件とSQL`}), conditionList(p.conditions),
+      p.marts.length ? el('p', {className: 'sub', textContent: L`使っているマート: ` + p.marts.join(L`、`)}) : null, el('pre', {textContent: p.sql}))];
+}
+const mark = p => changed.includes(p.id) ? ' changed' : '', badge = p => mark(p) ? el('span', {className: 'tag new', textContent: L`変わりました`}) : null;
+function tile(p) {
+  const {columns, rows: [row]} = p.result;
+  return el('section', {className: 'card tile' + mark(p)}, el('h3', {textContent: p.title}, badge(p)), el('b', {textContent: value(columns[0], row[0])}),
+    ...columns.slice(1).map((c, i) => el('div', {className: 'sub', textContent: `${plainName(c)} ${value(c, row[i + 1])}`})), ...notes(p));
+}
+// 大きさを手で決めていない部品は、数字を1列に、ほかを2列に並べる
+function spans(list) {
+  const found = [];
+  for (let i = 0; i < list.length;) {
+    let n = i;
+    while (n < list.length && isTile(list[n]) === isTile(list[i])) n++;
+    const run = list.slice(i, n);
+    if (isTile(list[i])) run.forEach(() => found.push(run.length <= 4 ? 12 / run.length : 3));
+    else {
+      let left = true;  // 右が空く部品は、横幅いっぱいにする
+      run.forEach((p, k) => { const wide = p.wide || (left && (k === run.length - 1 || run[k + 1].wide)); left = wide || !left; found.push(wide ? 12 : 6); });
+    }
+    i = n;
+  }
+  return found.map((s, i) => list[i].span || s);
+}
+let draft = null, removed = [];  // 配置を変えている間の、まだ保存していない並び
+// 見る人の権限にない表を使う部品。何の部品かは、サーバーも教えない
+const veiled = () => el('section', {className: 'card veiled'}, el('p', {className: 'sub', textContent: L`あなたの権限では見られないデータを使っている部品です。`}));
+function panels() {
+  const list = draft ?? board.panels, sizes = spans(list);
+  const canvas = el('div', {className: 'canvas' + (draft ? ' editing' : '')});
+  canvas.append(...list.map((p, i) => {
+    const card = p.hidden ? veiled() : isTile(p) ? tile(p) : el('section', {className: 'card' + mark(p)}, el('h3', {textContent: p.title}, badge(p)), p.result ? resultView(p, 0, p.height) : null, ...notes(p));
+    card.style.setProperty('--span', sizes[i]);
+    return draft ? editable(card, p, canvas) : card;
+  }));
+  return list.length ? [canvas] : [];
+}
+
+// --- 手で配置を変える。保存するまでは画面の中だけ
+const WIDTHS = [[3, L`1/4`], [4, L`1/3`], [6, L`半分`], [8, L`2/3`], [9, L`3/4`], [12, L`全幅`]];
+const near = n => WIDTHS.reduce((a, [w]) => Math.abs(w - n) < Math.abs(a - n) ? w : a, 12);
+function arrange() {
+  const sizes = spans(board.panels);
+  draft = board.panels.map((p, i) => ({...p, span: near(sizes[i])})); removed = []; changed = []; panel = '';
+  show();
+}
+function redraw(focus) {  // 右の会話や見る位置はそのままに、部品だけを描き直す
+  document.querySelector('.canvas').replaceWith(...(draft.length ? panels() : [el('div', {className: 'canvas'})]));
+  if (focus) document.querySelector(`[data-id="${focus[0]}"] ${focus[1]}`)?.focus();
+}
+function move(p, to) {
+  const from = draft.indexOf(p);
+  if (to < 0 || to >= draft.length || to === from) return false;
+  draft.splice(to, 0, ...draft.splice(from, 1));
+  return true;
+}
+function drag(e, moving, done) {
+  e.preventDefault();
+  const stop = () => { removeEventListener('pointermove', moving); removeEventListener('pointerup', stop); removeEventListener('pointercancel', stop); document.body.classList.remove('dragging'); done?.(); };
+  addEventListener('pointermove', moving); addEventListener('pointerup', stop); addEventListener('pointercancel', stop); document.body.classList.add('dragging');
+}
+function editable(card, p, canvas) {
+  card.dataset.id = p.id;
+  const grip = el('button', {type: 'button', className: 'grip', textContent: '⠿', title: L`つかんで動かす。矢印キーでも動きます`, ariaLabel: L`「${p.title}」を動かす`});
+  grip.onkeydown = e => {
+    const step = {ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1}[e.key];
+    if (step) { e.preventDefault(); if (move(p, draft.indexOf(p) + step)) redraw([p.id, '.grip']); }
+  };
+  grip.onpointerdown = e => {
+    card.classList.add('moving');
+    drag(e, at => {
+      if (at.clientY < 60) scrollBy(0, -14); else if (at.clientY > innerHeight - 60) scrollBy(0, 14);
+      const over = document.elementFromPoint(at.clientX, at.clientY)?.closest('.canvas > .card');
+      if (!over || over === card) return;
+      const box = over.getBoundingClientRect(), mine = card.getBoundingClientRect(), beside = Math.abs(box.top - mine.top) < 20;
+      const after = beside ? at.clientX > box.left + box.width / 2 : at.clientY > box.top + box.height / 2;
+      const next = after ? over.nextElementSibling : over;
+      if (next === card || (next === card.nextElementSibling && next !== null) || (next === null && canvas.lastElementChild === card)) return;
+      canvas.insertBefore(card, next);
+    }, () => { card.classList.remove('moving'); const order = [...canvas.children].map(c => c.dataset.id); draft.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id)); });
+  };
+  const title = el('input', {value: p.title, maxLength: 60, ariaLabel: L`題名`});
+  title.oninput = () => { p.title = title.value; };
+  const width = options(L`幅`, WIDTHS, p.span);
+  width.onchange = () => { p.span = +width.value; card.style.setProperty('--span', p.span); };
+  let form = null;
+  if (!isTile(p) && p.result) {
+    form = options(L`グラフの形`, [['おまかせ', L`おまかせ`], ['折れ線', L`折れ線`], ['棒', L`棒`], ['表だけ', L`表だけ`]], p.style);
+    form.onchange = async () => {
+      try { p.chart = (await api(`/api/boards/${board.id}/look`, {id: p.id, chart: form.value})).chart; p.style = form.value; p.height = 0; redraw([p.id, '.form']); }
+      catch (e) { form.value = p.style; document.querySelector('#top').replaceChildren(warn(e.message)); }
+    };
+    form.classList.add('form');
+  }
+  const out = p.removable === false ? null : el('button', {type: 'button', className: 'link', textContent: L`外す`, ariaLabel: L`「${p.title}」を外す`, onclick: () => { draft.splice(draft.indexOf(p), 1); removed.push(p.id); redraw(); }});
+  const corner = el('span', {className: 'corner', title: L`引っぱって大きさを変える`});
+  corner.onpointerdown = e => {
+    const x = e.clientX, y = e.clientY, start = card.getBoundingClientRect(), column = canvas.clientWidth / 12;
+    const body = card.querySelector('.plots') ?? card.querySelector('.scroll'), tall = body?.getBoundingClientRect().height ?? 0;
+    let height = p.height;
+    drag(e, at => {
+      p.span = near((start.width + at.clientX - x) / column); card.style.setProperty('--span', p.span); width.value = p.span;
+      if (body && Math.abs(at.clientY - y) > 12) { height = Math.min(1000, Math.max(140, Math.round((tall + at.clientY - y) / 20) * 20)); card.style.minHeight = start.height + height - tall + 'px'; }
+    }, () => { p.height = isTile(p) ? 0 : height; redraw(); });
+  };
+  card.querySelector('h3').replaceWith(el('div', {className: 'tools'}, grip, title, width, form, out));
+  card.append(corner);
+  return card;
+}
+async function keepLayout() {
+  if (draft.some(p => !p.title.trim())) { document.querySelector('#top').replaceChildren(warn(L`題名が空の部品があります。`)); return; }
+  const body = {panels: draft.map(p => ({id: p.id, title: p.title.trim(), chart: p.style, span: p.span, height: p.height})), removed};
+  document.querySelectorAll('.boardhead button').forEach(x => { x.disabled = true; });
+  try { board = await api(`/api/boards/${board.id}/layout`, body); draft = null; show(); }
+  catch (e) { show(); document.querySelector('#top').replaceChildren(warn(e.message)); }  // 失敗しても、直した並びは残す
+}
+
+const DAYS = [L`月`, L`火`, L`水`, L`木`, L`金`, L`土`, L`日`];
+const plan = s => ({'': L`定期更新なし`, day: L`毎日 ${s.hour}時に更新`, week: L`毎週${DAYS[s.weekday]}曜 ${s.hour}時に更新`, month: L`毎月${s.day}日 ${s.hour}時に更新`})[s.every];
+const options = (label, list, now) => { const s = el('select', {ariaLabel: label}, ...list.map(([v, t]) => el('option', {value: v, textContent: t}))); s.value = now; return s; };
+function scheduleForm() {
+  const s = board.schedule, range = (n, f, from = 0) => Array.from({length: n}, (_, i) => [i + from, f(i + from)]);
+  const every = options(L`間隔`, [['', L`しない`], ['day', L`毎日`], ['week', L`毎週`], ['month', L`毎月`]], s.every), weekday = options(L`曜日`, DAYS.map((d, i) => [i, d + L`曜`]), s.weekday);
+  const day = options(L`日`, range(28, d => L`${d}日`, 1), s.day), hour = options(L`時刻`, range(24, h => h + L`時`), s.hour);
+  const draw = () => { weekday.hidden = every.value !== 'week'; day.hidden = every.value !== 'month'; hour.hidden = !every.value; };
+  every.onchange = draw; draw();
+  const form = el('form', {}, every, weekday, day, hour, el('button', {className: 'main', textContent: L`決める`}));
+  form.onsubmit = e => { e.preventDefault(); panel = ''; act('schedule', {every: every.value, hour: +hour.value, weekday: +weekday.value, day: +day.value}); };
+  return el('section', {className: 'card'}, el('h3', {textContent: L`定期更新`}), form, el('p', {className: 'sub',
+    textContent: L`日本時間です。使っているマートも一緒に作り直します。更新しない設定では、開いたときに1時間より古ければ集計し直します。`}));
+}
+const LEVELS = [['', L`見られない`], ['view', L`見るだけ`], ['edit', L`編集できる`]];
+const teamRows = (teams, save) => board.groups.map(g => { const pick = options(g.name, LEVELS, teams[g.id] || '');
+  pick.onchange = () => { if (pick.value) teams[g.id] = pick.value; else delete teams[g.id]; save(g.id, pick.value); };
+  return el('div', {className: 'row'}, el('span', {textContent: L`グループ「${g.name}」`}), pick,
+    g.hidden ? el('span', {className: 'unseen', textContent: L`このグループには、${board.panels.length}つのうち${g.hidden}つが見えません`}) : null); });
+// ほかの人が作ったものを、管理者や責任者がグループに共有する
+const teamForm = () => el('section', {className: 'card share'}, el('h3', {textContent: L`グループに共有`}), ...teamRows({...board.share.groups}, (group, level) => act('share-group', {group, level})),
+  el('p', {className: 'sub', textContent: L`共有しても、相手のグループで見られない表を使う部品は、相手には見えません。`}));
+function shareForm() {
+  const levels = LEVELS, people = {...board.share.people}, teams = {...board.share.groups};
+  const everyone = options(L`全員`, levels, board.share.everyone), rows = el('div', {className: 'people'}), mail = el('input', {type: 'email', placeholder: L`相手のメールアドレス`, ariaLabel: L`相手のメールアドレス`});
+  const level = options(L`範囲`, levels.slice(1), 'view'), link = el('input', {readOnly: true, value: location.origin + '/board/' + board.id, ariaLabel: L`リンク`});
+  const draw = () => rows.replaceChildren(...Object.entries(people).map(([who, l]) => { const pick = options(who, levels.slice(1), l);
+    pick.onchange = () => { people[who] = pick.value; save(); };
+    return el('div', {className: 'row'}, el('span', {textContent: who}), pick, el('button', {type: 'button', className: 'link', textContent: L`外す`, onclick: () => { delete people[who]; save(); }})); }));
+  const save = () => act('share', {everyone: everyone.value, people, groups: teams});
+  everyone.onchange = save; draw();
+  const form = el('form', {}, mail, level, el('button', {textContent: L`加える`}));
+  form.onsubmit = e => { e.preventDefault(); const who = mail.value.trim().toLowerCase(); if (who) { people[who] = level.value; save(); } };
+  return el('section', {className: 'card share'}, el('h3', {textContent: L`共有`}), el('div', {className: 'row'}, el('span', {textContent: L`ログインできる全員`}), everyone), ...teamRows(teams, save), rows, form,
+    el('div', {className: 'row'}, link, el('button', {type: 'button', textContent: L`リンクをコピー`, onclick: e => { link.select(); navigator.clipboard.writeText(link.value).then(() => { e.target.textContent = L`コピーしました`; }, () => {}); }})),
+    board.groups.length ? el('p', {className: 'sub', textContent: L`共有しても、相手のグループで見られない表を使う部品は、相手には見えません。`}) : null,
+    el('p', {className: 'sub', textContent: me.login || me.user !== 'local-user' ? L`リンクだけでは見られません。上で選んだ人が、ログインして開けます。`
+      : L`今はログインなしで、このPCだけで動いています。設定は保存されますが、ほかの人が開けるのは、ログインを使う設定で公開した後です。`}));
+}
+
+// 使われなくなったものは、予告してから定期更新だけを止める
+function upkeepNote() {
+  const u = board.upkeep, using = text => el('button', {type: 'button', textContent: text, onclick: () => act('using')});
+  const box = (text, ...more) => el('div', {className: 'warn upkeep'}, el('span', {textContent: text}), ...more);
+  return [
+    board.handed ? box(L`${clock(board.handed.at)} に ${board.handed.by} さんから、このダッシュボードのオーナーを移されました。`, el('button', {type: 'button', textContent: L`確認した`, onclick: () => api(`/api/boards/${board.id}/noted`, {}).then(() => { board.handed = null; show(); }).catch(() => {})})) : '',
+    u.stop_at ? box(L`${clock(u.stop_at)} に定期更新を止めます。使っている方は知らせてください。`, using(L`使っています`)) : '',
+    u.stopped ? box(u.why === 'broken' ? L`管理する人がいないまま更新に失敗したため、定期更新を止めました。` : L`使われていなかったため、定期更新を止めました。開くとその場で集計し直します。`, editor() ? using(L`再開する`) : null) : '',
+    u.orphan ? box(L`管理する人がいません。内容は保証されません。`, editor() && board.role === 'edit' ? el('button', {type: 'button', textContent: L`自分が引き継ぐ`, onclick: () => act('adopt')}) : null) : ''];
+}
+
+function show() {
+  document.title = board.title + L` | AI分析`;
+  page.className = editor() ? 'board' : 'wide';
+  const toggle = name => () => { panel = panel === name ? '' : name; show(); };
+  const remove = el('button', {type: 'button', textContent: L`削除`, onclick: () => {
+    const r = board.reach, seen = [r.people ? L`${r.people}人` : '', r.groups ? L`${r.groups}個のグループ` : '', r.everyone ? L`ログインできる全員` : ''].filter(Boolean).join(L`、`);
+    document.querySelector('#top').replaceChildren(el('div', {className: 'warn', role: 'alert'}, el('p', {textContent: (seen ? L`いま${seen}に共有しています。消すと、その人たちからも見えなくなります。` : L`だれにも共有していません。`) + L`30日間は「マートとごみ箱」から戻せます。`}),
+      el('div', {className: 'row'}, el('button', {type: 'button', textContent: L`ごみ箱に入れる`, onclick: () => api(`/api/boards/${board.id}/delete`, {}).then(() => { location.href = '/trash'; }).catch(e => document.querySelector('#top').prepend(warn(e.message)))}),
+        el('button', {type: 'button', textContent: L`やめる`, onclick: show}))));
+    document.querySelector('#top').scrollIntoView({block: 'center'});
+  }});
+  const times = board.panels.map(p => p.at).filter(Boolean).sort(), when = times.length ? L`${clock(times[0])} 時点` : '';
+  const head = el('div', {className: 'boardhead'}, el('div', {}, el('h2', {textContent: board.title}),
+      el('p', {className: 'sub', textContent: [when, board.panels.length ? plan(board.schedule) : '', board.next_at ? L`次は ${clock(board.next_at)}` : '', L`オーナー: ${board.owner}`, board.creator ? L`作った人: ${board.creator}` : ''].filter(Boolean).join(L`　`)})),
+    draft ? el('div', {className: 'row'}, el('button', {type: 'button', className: 'main', textContent: L`この配置で保存`, onclick: keepLayout}), el('button', {type: 'button', textContent: L`やめる`, onclick: () => { draft = null; show(); }})) :
+    editor() || board.manage ? el('div', {className: 'row'},
+      editor() && board.panels.length ? el('button', {type: 'button', textContent: L`配置を変える`, onclick: arrange}) : null,
+      editor() && board.panels.length ? el('button', {type: 'button', textContent: L`今すぐ更新`, onclick: () => act('refresh', {}, L`マートと部品を集計し直しています`)}) : null,
+      editor() && board.panels.length ? el('button', {type: 'button', textContent: L`定期更新`, ariaPressed: String(panel === 'schedule'), onclick: toggle('schedule')}) : null,
+      board.share ? el('button', {type: 'button', textContent: L`共有`, ariaPressed: String(panel === 'share'), onclick: toggle('share')}) : null,
+      board.undo ? el('button', {type: 'button', textContent: L`元に戻す`, onclick: () => act('undo')}) : null,
+      board.manage && (me.login || me.user !== 'local-user') ? el('button', {type: 'button', textContent: L`オーナーを移す`, ariaPressed: String(panel === 'owner'), onclick: toggle('owner')}) : null, board.manage ? remove : null) : null);
+  const body = el('div', {className: 'boardbody'}, head, ...upkeepNote(), panel === 'schedule' ? scheduleForm() : panel === 'owner' ? ownerForm(`/api/boards/${board.id}`, () => location.reload()) : panel === 'share' && board.share ? board.role === 'owner' ? shareForm() : teamForm() : '',
+    board.problems.length ? el('div', {className: 'warn'}, el('b', {textContent: L`前回の更新でできなかったこと`}), list(board.problems.map(tr))) : '',
+    draft ? el('p', {className: 'sub', textContent: L`⠿をつかんで並べ替え、右下の角を引っぱって大きさを変えられます。保存するまで、ほかの人の画面は変わりません。` + (draft.some(p => p.removable === false) ? L`ほかの人が足した部品は外せません。` : '')}) : '',
+    el('div', {id: 'top'}, draft ? '' : board.talk?.at(-1)?.choices?.length ? question(board.talk.at(-1)) : board.pending ? outline(board.pending) : ''), ...panels());
+  if (!editor()) {
+    if (board.role === 'owner') body.querySelector('#top').append(warn(L`いまの権限では見られない部品があるため、中身は変えられません。共有と削除はできます。`));
+    page.replaceChildren(body); return;
+  }
+  const log = el('div', {className: 'log'}, board.unseen ? el('p', {className: 'sub', textContent: L`ほかの人の会話${board.unseen}件は、あなたに見られないデータの話を含むことがあるため、出していません。`}) : '', ...board.talk.map(t => el('div', {}, el('p', {className: 'mine', textContent: tr(t.text)}), t.by !== me.user ? el('small', {className: 'sub', textContent: t.by}) : null,
+    el('p', {className: 'answer', textContent: tr(t.reply)}))), learnedNote(board.learned) ?? '');
+  if (board.pending && !board.talk.at(-1)?.choices?.length) log.append(el('div', {className: 'waiting'}, el('b', {textContent: board.panels.length ? L`まだ変えていません。` : L`まだ作っていません。`}),
+    el('button', {type: 'button', className: 'link', textContent: L`内容を確かめて進める`, onclick: () => document.querySelector('#top').scrollIntoView({block: 'start'})})));
+  const form = askForm(L`追加や変更の依頼`, board.pending ? L`例: 店舗別は外して、期間は3か月に` : L`例: カテゴリ別の売上も追加して`, text => {
+    log.append(el('p', {className: 'mine', textContent: text.text}));
+    act('talk', text, L`構成を考え、使えるマートがあるか確かめています`);
+  });
+  page.replaceChildren(body, el('aside', {className: 'talk', inert: !!draft}, el('h3', {textContent: L`会話で作る・直す`}), log, form));
+  log.scrollTop = log.scrollHeight;
+}
+
+account.then(async found => {
+  me = found;
+  if (!id) return start();
+  try { board = await api('/api/boards/' + id); show(); } catch (e) { page.replaceChildren(warn(e.message)); }
+}).catch(e => page.replaceChildren(warn(e.message)));
+</script></body></html>

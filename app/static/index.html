@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>質問 | AI分析</title><link rel="stylesheet" href="/assets/style.css"></head>
+<body>
+<header><h1>AI分析</h1><div id="side"><button id="new" type="button">新しい質問</button><h2>これまでの質問</h2><ul id="history"></ul></div></header>
+<main id="page"></main>
+<script src="/assets/vendor/echarts-6.1.0.common.min.js"></script>
+<script src="/assets/lang.js"></script>
+<script src="/assets/common.js"></script>
+<script src="/assets/chart.js"></script>
+<script>
+const page = document.querySelector('#page'), past = document.querySelector('#history');
+const states = {planning: L`条件を作成中`, waiting: L`条件の確認待ち`, running: L`集計中`, declined: L`答えられなかった`, failed: L`失敗`, hidden: L`見られない`};
+let current = null, chats = [];  // current は表示中の質問。別の質問を開いた後に、前の返事で画面を上書きしない
+
+function drawHistory() {
+  past.replaceChildren(...chats.map(c => el('li', {}, el('button', {type: 'button', ariaCurrent: String(c.id === current), onclick: () => { location.hash = c.id; }},
+    el('span', {textContent: c.question}), states[c.status] ? el('small', {textContent: states[c.status]}) : null))));
+}
+const reload = () => api('/api/chats').then(found => { chats = found; drawHistory(); }).catch(() => {});
+
+function home() {
+  current = null; drawHistory(); document.title = L`質問 | AI分析`;
+  const q = el('textarea', {id: 'q', maxLength: 500, required: true, rows: 2, ariaLabel: L`質問`, placeholder: L`例: 売上の推移と、その背景は？`});
+  let model = el('span');
+  const form = el('form', {id: 'ask'}, q, model, el('button', {className: 'main', textContent: L`質問する`}));
+  form.onsubmit = e => { e.preventDefault(); if (q.value.trim()) ask(q.value.trim(), model.value); };
+  q.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); form.requestSubmit(); } };
+  const extra = el('div');
+  page.replaceChildren(el('div', {className: 'home'}, el('h2', {textContent: L`何を調べますか？`}), form,
+    el('p', {className: 'sub', textContent: L`集計の前に条件を確認します。質問と回答は記録され、管理者が見ます。`}), extra));
+  account.then(me => {
+    if (me.nothing) { form.replaceWith(el('div', {className: 'warn', textContent: tr(me.nothing)})); return; }
+    const pick = modelPicker(me);
+    model.replaceWith(pick); model = pick;
+    const samples = me.examples.length ? me.examples : me.starters.map(tr);
+    if (samples.length) extra.append(el('h3', {textContent: me.examples.length ? L`サンプルの質問（AIは呼ばず、決まった返答を表示）` : L`質問の例`}),
+      el('ul', {className: 'starters'}, ...samples.map(t => el('li', {}, el('button', {type: 'button', className: 'example', textContent: t, onclick: () => ask(t, model.value)})))));
+    extra.append(el('h3', {textContent: L`使えるデータ`}), el('p', {textContent: me.tables.join(L`、`)}), el('p', {className: 'sub', textContent: tr(me.note)}));
+  }).catch(() => {});
+  q.focus();
+}
+const title = text => el('h2', {className: 'asked', textContent: text});
+const working = (text, steps = []) => el('div', {className: 'card working', ariaLive: 'polite'},
+  ...steps.map(s => el('div', {className: 'done', textContent: tr(s)})), el('div', {className: 'now', textContent: text}));
+
+async function ask(text, model) {
+  const mine = current = Symbol();
+  drawHistory(); page.replaceChildren(title(text), working(L`質問を読み、集計の条件を考えています`));
+  try {
+    const chat = await api('/api/chats', {text, model: model || null});
+    await reload();
+    if (current === mine) location.hash = chat.id;
+  } catch (e) { if (current === mine) page.replaceChildren(title(text), el('div', {className: 'warn', textContent: e.message})); }
+}
+async function open(id) {
+  const mine = current = id;
+  drawHistory();
+  try { const chat = await api('/api/chats/' + id); if (current === mine) show(chat); }
+  catch (e) { if (current === mine) page.replaceChildren(el('div', {className: 'warn', textContent: e.message})); }
+}
+// 送っている間も、1.5秒ごとに進み具合を読む
+async function send(chat, action, body, text) {
+  page.replaceChildren(title(chat.question), working(text));
+  chats.filter(c => c.id === chat.id).forEach(c => { c.status = action === 'confirm' ? 'running' : 'planning'; }); drawHistory();
+  const timer = setInterval(async () => {
+    const now = await api('/api/chats/' + chat.id).catch(() => null);
+    if (busy && current === chat.id && now?.status === 'running') page.replaceChildren(title(chat.question), working(nowText(now.steps), now.steps));
+  }, 1500);
+  let busy = true, result, error;
+  try { result = await api(`/api/chats/${chat.id}/${action}`, body); } catch (e) { error = e; }
+  busy = false; clearInterval(timer); reload();
+  if (current !== chat.id) return;
+  show(result || chat);
+  if (error) page.append(el('div', {className: 'warn', textContent: error.message}));
+}
+const nowText = steps => steps.at(-1) === '回答の文章' ? L`回答に誤りがないか調べています` : steps.length ? L`内訳を調べ、回答をまとめています` : L`集計しています`;
+
+function show(chat) {
+  document.title = chat.question + L` | AI分析`;
+  const parts = [title(chat.question)];
+  if (chat.status === 'waiting') parts.push(confirmView(chat));
+  else if (chat.status === 'answered') parts.push(...answerView(chat), pin(chat), rating(chat));
+  else if (chat.status === 'running' || chat.status === 'planning') {
+    parts.push(working(nowText(chat.steps), chat.steps));
+    setTimeout(() => { if (current === chat.id) open(chat.id); }, 2500);
+  } else parts.push(el('div', {className: 'card', textContent: tr(chat.message)}), learnedNote(chat.learned) ?? '', ...(chat.status === 'declined' ? [rating(chat)] : []));
+  page.replaceChildren(...parts);
+}
+function confirmView(chat) {
+  const fix = el('input', {maxLength: 500, required: true, placeholder: L`例: キャンセルも含めて`, ariaLabel: L`条件の修正`});
+  const form = el('form', {}, fix, el('button', {textContent: L`条件を直す`}));
+  form.onsubmit = e => { e.preventDefault(); send(chat, 'revise', {text: fix.value}, L`条件を直しています`); };
+  return el('div', {className: 'card confirm'}, el('h3', {textContent: L`この条件で集計してよいですか？`}), el('p', {textContent: chat.message}), conditionList(chat.conditions), learnedNote(chat.learned),
+    el('p', {className: 'sub'}, el('span', {className: 'guess', textContent: L`仮`}), L` は、質問になかったためAIが仮に決めた条件です。集計のあと、同じ定義で内訳も調べます。`),
+    el('button', {type: 'button', className: 'main', textContent: L`この条件で集計する`, onclick: () => send(chat, 'confirm', {}, L`集計しています`)}),
+    el('div', {className: 'fix'}, el('span', {className: 'sub', textContent: L`違うところがあれば`}), form));
+}
+function answerView(chat) {
+  const r = chat.report || {text: chat.answer, points: [], next: ''};  // 前の記録には、分けた回答がない
+  return [el('div', {className: 'report'}, el('p', {className: 'lead', textContent: r.text}),
+      r.points.length ? el('ul', {className: 'points'}, ...r.points.map(p => el('li', {}, el('b', {textContent: p.title}), p.text))) : null,
+      r.next ? el('p', {className: 'next'}, el('b', {textContent: L`次に確かめること`}), r.next) : null),
+    chat.issues.length ? warnBox(chat.issues) : el('p', {className: 'sub checked', textContent: L`自動チェックで気になる点は見つかりませんでした。正しさを保証するものではありません。`}),
+    el('section', {className: 'card'}, resultView(chat), el('details', {}, el('summary', {textContent: L`集計条件`}), list(chat.conditions)), sqlBox(chat.sql),
+      chat.model ? el('p', {className: 'sub model', textContent: L`使ったモデル: ${chat.model}`}) : null),
+    extrasView(chat) ?? ''];
+}
+// 答えの表とグラフを、そのままダッシュボードの部品にする
+function pin(chat) {
+  const pick = el('select', {ariaLabel: L`追加するダッシュボード`}, el('option', {value: '', textContent: L`新しいダッシュボード`})), note = el('span', {className: 'sub', ariaLive: 'polite'});
+  api('/api/boards').then(found => pick.append(...found.filter(b => b.editable).map(b => el('option', {value: b.id, textContent: b.title})))).catch(() => {});
+  const button = el('button', {type: 'button', textContent: L`ダッシュボードに追加`, onclick: () => api('/api/pins', {chat_id: chat.id, board_id: pick.value || null})
+    .then(b => note.replaceChildren(L`追加しました。`, el('a', {href: '/board/' + b.id, textContent: L`開く`}))).catch(e => { note.textContent = e.message; })});
+  return el('div', {className: 'row pin'}, pick, button, note);
+}
+// 押した時点で保存し、コメントは書きたい人だけが足す
+function rating(chat) {
+  const note = el('p', {className: 'sub', ariaLive: 'polite'}), comment = el('input', {maxLength: 500, ariaLabel: L`評価のコメント`, value: chat.rating?.['コメント'] || ''});
+  const save = async (value, text) => {
+    try { chat = await api(`/api/chats/${chat.id}/rating`, {rating: value, comment: text}); note.textContent = text ? L`コメントを送りました。` : L`評価を記録しました。`; draw(); }
+    catch (e) { note.textContent = e.message; }
+  };
+  const form = el('form', {}, comment, el('button', {textContent: L`コメントを送る`}));
+  form.onsubmit = e => { e.preventDefault(); save(chat.rating['評価'], comment.value.trim()); };
+  const buttons = ['良い', '普通', '悪い'].map(value => el('button', {type: 'button', value, textContent: tr(value), onclick: () => save(value, comment.value.trim())}));
+  const draw = () => {
+    const now = chat.rating?.['評価'];
+    buttons.forEach(b => { b.ariaPressed = String(b.value === now); });
+    form.hidden = !now;
+    comment.placeholder = now === '良い' ? L`良かったところ（任意）` : L`違っていたところ、足りないところ（任意）`;
+  };
+  draw();
+  return el('div', {className: 'rating'}, el('div', {className: 'row'}, el('span', {textContent: L`この回答はどうでしたか？`}), ...buttons), form, note);
+}
+document.querySelector('#new').onclick = () => { if (location.hash) location.hash = ''; else home(); };
+const route = () => { const id = location.hash.slice(1); if (id) open(id); else home(); };
+addEventListener('hashchange', route);
+reload(); route();
+</script></body></html>

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Claude Codeとの接続 | AI分析</title><link rel="stylesheet" href="/assets/style.css"></head>
+<body>
+<header><h1>AI分析</h1></header>
+<main>
+  <h2 class="asked">Claude Codeとの接続</h2>
+  <div id="note" aria-live="polite"></div>
+  <div id="body"></div>
+</main>
+<script src="/assets/lang.js"></script>
+<script src="/assets/common.js"></script>
+<script>
+const $ = s => document.querySelector(s), token = location.pathname.split('/')[2];
+const fail = e => $('#note').replaceChildren(el('div', {className: 'warn', role: 'alert', textContent: e.message}));
+const line = (name, value) => el('li', {}, el('span', {className: 'sub', textContent: name + ' '}), el('b', {textContent: value}));
+function permit(ask) {
+  const answer = allow => e => {
+    for (const b of e.target.parentNode.children) b.disabled = true;
+    api('/api/connect/answer', {token, allow}).then(done => { location.replace(done.url); }).catch(fail);
+  };
+  $('#body').replaceChildren(el('section', {className: 'card'}, el('h3', {textContent: L`Claude Codeからの接続を許可しますか？`}),
+    el('p', {textContent: L`許可すると、この接続元のClaudeが、あなたとして、あなたが見られるデータを集計できるようになります。質問と結果は記録され、管理者が見ます。`}),
+    el('ul', {className: 'conditions'}, line(L`接続元が名乗っている名前`, ask.name || L`（名前なし）`), line(L`戻り先`, L`${ask.to}（あなたのパソコン）`), line(L`許可するあなた`, ask.user)),
+    el('p', {className: 'warn', textContent: L`いま自分でClaude Codeからつなごうとしたのでなければ、許可しないでください。`}),
+    el('div', {className: 'row'}, el('button', {className: 'main', textContent: L`接続を許可する`, onclick: answer(true)}), el('button', {textContent: L`許可しない`, onclick: answer(false)}))));
+}
+function draw(found) {
+  $('#note').replaceChildren();
+  $('#body').replaceChildren(el('section', {className: 'card'}, el('h3', {textContent: L`つないでいるClaude Code`}),
+      el('ul', {className: 'conditions'}, ...(found.items.length ? found.items.map(c => {
+        const cut = sure(L`解除する`, L`本当に解除する`, () => api('/api/connect/cut', {id: c.id}).then(draw).catch(fail));
+        return el('li', {}, el('span', {textContent: c.name || L`（名前なし）`}), ' ', el('span', {className: 'sub', textContent: L`${clock(c.created_at)} に許可　最後に使った日時 ${clock(c.used_at)}`}), ' ', cut);
+      }) : [el('li', {className: 'sub', textContent: L`まだありません。`})])),
+      el('p', {className: 'sub', textContent: L`30日使わなければ、自動で切れます。`})),
+    el('section', {className: 'card'}, el('h3', {textContent: L`つなぎ方`}),
+      el('p', {textContent: L`ターミナルで次を実行し、Claude Codeの中で /mcp を開いて ai-analytics を選ぶと、許可の画面が開きます。`}),
+      el('pre', {textContent: `claude mcp add --scope user --transport http ai-analytics ${found.url}`})));
+}
+(token ? api('/api/connect/ask', {token}).then(permit) : api('/api/connect').then(draw)).catch(fail);
+</script></body></html>

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>メモリ | AI分析</title><link rel="stylesheet" href="/assets/style.css"></head>
+<body>
+<header><h1>AI分析</h1></header>
+<main>
+  <h2 class="asked">あなたのメモリ</h2>
+  <p>仕事の役割や課題、いつも見たい範囲を書いておくと、質問とダッシュボードでAIが先に読みます。毎回の説明は要りません。</p>
+  <p class="sub">会話で話したことを、AIが足すこともあります。この一覧はあなただけに表示され、管理画面には出ません。答える内容に関係するときは、AIに渡します。</p>
+  <section class="card memory">
+    <form id="add"><input id="text" maxlength="200" required aria-label="覚えること" placeholder="例: 家電の仕入れ担当。関東の店舗の欠品を減らしたい"><button class="main">覚える</button></form>
+    <div id="note" aria-live="polite"></div>
+    <ul class="conditions" id="items"></ul>
+  </section>
+</main>
+<script src="/assets/lang.js"></script>
+<script src="/assets/common.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const fail = e => $('#note').replaceChildren(el('div', {className: 'warn', textContent: e.message}));
+function draw(items) {
+  $('#note').replaceChildren();
+  $('#items').replaceChildren(...(items.length ? items.toReversed().map(m => {
+    const row = el('li', {}), edit = el('button', {type: 'button', className: 'link', textContent: L`直す`});
+    edit.onclick = () => {
+      const text = el('input', {value: m.text, maxLength: 200, required: true, ariaLabel: L`覚えること`}), form = el('form', {}, text, el('button', {textContent: L`保存`}));
+      form.onsubmit = e => { e.preventDefault(); api('/api/memory', {id: m.id, text: text.value}).then(draw).catch(fail); };
+      row.replaceChildren(form); text.focus();
+    };
+    row.append(el('span', {textContent: m.text}), el('span', {className: 'sub', textContent: L`${m.by === 'AI' ? L`AIが会話から` : L`自分で`}　${clock(m.at)}`}), edit,
+      el('button', {type: 'button', className: 'link', textContent: L`消す`, onclick: () => api(`/api/memory/${m.id}/delete`, {}).then(draw).catch(fail)}));
+    return row;
+  }) : [el('li', {className: 'sub', textContent: L`まだありません。`})]));
+}
+$('#add').onsubmit = e => { e.preventDefault(); api('/api/memory', {text: $('#text').value}).then(items => { $('#text').value = ''; draw(items); }).catch(fail); };
+api('/api/memory').then(draw).catch(fail);
+</script></body></html>

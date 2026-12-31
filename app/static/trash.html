@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>マートとごみ箱 | AI分析</title><link rel="stylesheet" href="/assets/style.css"></head>
+<body>
+<header><h1>AI分析</h1></header>
+<main>
+  <h2 class="asked">マートとごみ箱</h2>
+  <div id="note" aria-live="polite"></div>
+  <section class="card"><h3>ごみ箱</h3><p class="sub">消したダッシュボードとマートです。期限までは戻せて、過ぎると自動で完全に消えます。ダッシュボードは、共有も元のまま戻ります。</p>
+    <div class="scroll"><table><thead><tr><th>名前</th><th>種類</th><th>オーナー</th><th>消した人</th><th>消した日時</th><th>戻せる期限</th><th></th></tr></thead><tbody id="items"></tbody></table></div></section>
+  <section class="card"><h3>自分のマート</h3><p class="sub">よく使う集計を済ませた、共通の表です。使っているダッシュボードがなければ消せます。</p><div id="marts"></div></section>
+</main>
+<script src="/assets/lang.js"></script>
+<script src="/assets/common.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+let me = null;
+const fail = e => $('#note').replaceChildren(el('div', {className: 'warn', role: 'alert', textContent: e.message}));
+const load = () => api('/api/trash').then(draw).catch(fail);
+function draw(found) {
+  $('#note').replaceChildren();
+  $('#items').replaceChildren(...(found.items.length ? found.items.map(x => el('tr', {}, el('td', {textContent: x.title}), el('td', {textContent: x.kind === 'boards' ? L`ダッシュボード` : L`マート`}), el('td', {textContent: tr(x.owner)}), el('td', {textContent: tr(x.by)}),
+    el('td', {textContent: clock(x.at)}), el('td', {textContent: clock(x.until)}), el('td', {}, el('button', {type: 'button', textContent: L`戻す`, onclick: e => { e.target.disabled = true;
+      api(`/api/trash/${x.kind}/${encodeURIComponent(x.id)}/restore`, {}).then(now => { x.kind === 'boards' ? location.href = '/board/' + x.id : draw(now); }).catch(error => { e.target.disabled = false; fail(error); }); }}))))
+    : [el('tr', {}, el('td', {colSpan: 7, className: 'sub', textContent: L`空です。`}))]));
+  $('#marts').replaceChildren(...(found.marts.length ? found.marts.map(m => {
+    const more = el('div'), done = () => { more.replaceChildren(); load(); };
+    return el('div', {className: 'mart'}, m.handed ? el('div', {className: 'warn upkeep'}, el('span', {textContent: L`${clock(m.handed.at)} に ${m.handed.by} さんから、このマートのオーナーを移されました。`}), el('button', {type: 'button', textContent: L`確認した`, onclick: () => api(`/api/marts/${m.name}/noted`, {}).then(load).catch(fail)})) : null,
+      el('div', {className: 'row'}, el('code', {textContent: m.name}), el('span', {textContent: m.description}), el('span', {className: 'sub', textContent: m.used ? L`${m.used}個のダッシュボードが使っています` : L`使われていない`}),
+        m.used ? null : sure(L`消す`, L`本当に消す`, () => api(`/api/marts/${m.name}/delete`, {}).then(load).catch(fail)),
+        me.login || me.user !== 'local-user' ? el('button', {type: 'button', className: 'link', textContent: L`オーナーを移す`, onclick: () => more.childElementCount ? more.replaceChildren() : more.replaceChildren(ownerForm(`/api/marts/${m.name}`, done))}) : null), more);
+  }) : [el('p', {className: 'sub', textContent: L`まだありません。`})]));
+}
+account.then(found => { me = found; load(); }).catch(fail);
+</script></body></html>

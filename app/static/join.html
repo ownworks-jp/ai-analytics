@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登録 | AI分析</title><link rel="stylesheet" href="/assets/style.css"></head>
+<body data-guest>
+<header><h1>AI分析</h1></header>
+<main class="narrow">
+  <section class="card">
+    <h2 id="title">登録</h2>
+    <form id="code" class="stack" hidden>
+      <p class="sub">招待や再設定のリンクは、もう一度開き直してください。初めて設定する管理者は、初期設定コードを入れてください。</p>
+      <label>初期設定コード<input id="token" type="password" maxlength="200" required autocomplete="off"></label>
+      <button class="main">次へ</button>
+    </form>
+    <div id="join" hidden>
+      <form id="register" class="stack">
+        <label>メールアドレス<input id="email" type="email" maxlength="254" required autocomplete="username"></label>
+        <label>新しいパスワード（12文字以上）<input id="password" type="password" minlength="12" maxlength="200" required autocomplete="new-password"></label>
+        <label>もう一度<input id="again" type="password" maxlength="200" required autocomplete="new-password"></label>
+        <button class="main">登録する</button>
+      </form>
+      <div id="sso" class="stack"></div>
+    </div>
+    <div id="problem" class="warn" role="alert" hidden></div>
+  </section>
+</main>
+<script src="/assets/lang.js"></script>
+<script src="/assets/common.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const titles = {setup: L`最初の管理者の登録`, invite: L`利用者の登録`, reset: L`ログイン方法の再設定`};
+let token = location.hash.slice(1);
+history.replaceState(null, '', location.pathname);  // 秘密の値を、アドレス欄と履歴に残さない
+onhashchange = () => { if (location.hash) location.reload(); };  // 同じタブで別のリンクを開いたとき
+
+async function open(value) {
+  try {
+    const link = await api('/api/auth/link', {token: value});
+    token = value;
+    $('#title').textContent = titles[link.kind];
+    $('#email').value = link.email; $('#email').readOnly = !!link.email;
+    $('#code').hidden = true; $('#join').hidden = false; $('#problem').hidden = true;
+  } catch (e) { $('#code').hidden = false; problem(e.message); }
+}
+if (token) open(token); else $('#code').hidden = false;
+$('#code').onsubmit = e => { e.preventDefault(); open($('#token').value.trim()); };
+$('#register').onsubmit = e => {
+  e.preventDefault();
+  if ($('#password').value !== $('#again').value) return problem(L`2つのパスワードが違います`);
+  submit(e.submitter, '/api/auth/register', () => ({token, email: $('#email').value, password: $('#password').value}));
+};
+ssoButtons($('#sso'), () => ({token, email: $('#email').value}), () => $('#email').reportValidity());
+</script></body></html>

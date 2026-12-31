@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>管理 | AI分析</title><link rel="stylesheet" href="/assets/style.css"></head>
+<body>
+<header><h1>AI分析</h1></header>
+<main class="wide">
+  <div class="tabs" role="tablist"><button type="button" role="tab" data-tab="log">やり取り</button><button type="button" role="tab" data-tab="semantic">定義の改善<span id="count"></span></button><button type="button" role="tab" data-tab="lineage">マートと依存関係</button><button type="button" role="tab" data-tab="people" hidden>利用者</button></div>
+  <div id="tab-log">
+  <section class="stats" id="stats"></section>
+  <div class="split">
+    <section class="card">
+      <form id="filter"><input id="word" aria-label="検索" placeholder="質問・利用者・モデル・MCPで検索">
+        <select id="kind" aria-label="絞り込み"><option value="">すべて</option><option value="flag">要確認</option><option value="revised">条件を直した</option>
+        <option value="bad">評価が悪い</option>
+        <option value="declined">答えられなかった</option><option value="failed">失敗</option><option value="waiting">確認待ち</option></select></form>
+      <div class="scroll"><table><thead><tr><th>日時</th><th>質問</th><th>利用者</th><th>状態</th></tr></thead><tbody id="rows"></tbody></table></div>
+      <p class="sub" id="note"></p>
+    </section>
+    <section class="card" id="detail" aria-live="polite"><p class="sub">左の質問を選ぶと、経過が出ます。</p></section>
+  </div>
+  </div>
+  <div id="tab-semantic" hidden>
+  <div class="split">
+    <section class="card">
+      <div class="head"><h2>AIからの改善提案</h2><button id="analyze">やり取りを読み直す</button></div>
+      <p class="sub" id="summary" aria-live="polite"></p>
+      <div id="proposals"></div>
+    </section>
+    <section class="card">
+      <h2>今の定義（セマンティックレイヤー）</h2>
+      <dl id="definitions"></dl>
+      <p class="sub">ここにない条件は、集計の前に利用者へ確認します。</p>
+      <details><summary>これまでの判断</summary><div id="decisions"></div></details>
+    </section>
+  </div>
+  </div>
+  <div id="tab-lineage" hidden>
+    <section class="card"><h2>データマート</h2><div class="scroll"><table><thead><tr><th>名前</th><th>1行が何か、使い道</th><th>元の表</th><th class="num">使っているダッシュボード</th><th class="num">30日で見た人</th><th class="num">行数</th><th>最後に作った時刻</th><th>オーナー</th></tr></thead><tbody id="marts"></tbody></table></div></section>
+    <section class="card"><h2>ダッシュボードの利用状況</h2>
+      <p class="sub">60日開かれなければ、30日後に定期更新を止めると自動で予告します。「使っています」の返事があれば止めません。止めるのは更新だけで、消しません。</p>
+      <div id="upkeep-note" aria-live="polite"></div>
+      <div class="scroll"><table><thead><tr><th>ダッシュボード</th><th>状態</th><th class="num">30日で見た人</th><th>最後に開いた日</th><th>定期更新</th><th>オーナー</th><th></th></tr></thead><tbody id="boards-use"></tbody></table></div></section>
+    <section class="card"><h2>依存関係</h2><p class="sub">選ぶと、つながっているものだけが残ります。点線は、マートを通さず元の表を直接読んでいるものです。</p>
+      <div class="lineage" id="lineage"></div></section>
+    <section class="card" id="node" aria-live="polite" hidden></section>
+  </div>
+  <div id="tab-people" hidden>
+  <section class="card" id="users">
+    <h2>利用者</h2>
+    <form id="invite"><input id="invite-email" type="email" maxlength="254" required aria-label="招待する人のメールアドレス" placeholder="招待する人のメールアドレス">
+      <select id="invite-role" aria-label="役割"><option value="member">利用者</option><option value="admin">管理者</option></select>
+      <button class="main">招待リンクを作る</button></form>
+    <div id="made" aria-live="polite"></div>
+    <p class="sub">グループに入れる人は、下のグループで「加える」と、招待とまとめてできます。</p>
+    <div class="scroll"><table><thead><tr><th>メールアドレス</th><th>役割</th><th>ログイン方法</th><th>登録</th><th></th></tr></thead><tbody id="people"></tbody></table></div>
+  </section>
+  <h2>グループと見られるデータ</h2>
+  <div id="groups"></div>
+  </div>
+</main>
+<script src="/assets/vendor/echarts-6.1.0.common.min.js"></script>
+<script src="/assets/lang.js"></script>
+<script src="/assets/common.js"></script>
+<script src="/assets/groups.js"></script>
+<script src="/assets/chart.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const names = {planning: L`条件を作成中`, waiting: L`確認待ち`, running: L`集計中`, answered: L`回答済み`, declined: L`答えられなかった`, failed: L`失敗`};
+const time = clock;
+let all = [], selected = null;
+const tabs = [...document.querySelectorAll('[data-tab]')];
+function tab(name) {
+  tabs.forEach(t => { const on = t.dataset.tab === name; t.ariaSelected = String(on); $('#tab-' + t.dataset.tab).hidden = !on; });
+}
+tabs.forEach(t => { t.onclick = () => { tab(t.dataset.tab); if (t.dataset.tab === 'lineage') openLineage(); }; });
+tab('log');
+
+const tests = {'': () => true, flag: c => c.issues > 0, revised: c => c.revisions > 0, bad: c => c.rating?.['評価'] === '悪い'};
+function draw() {
+  const word = $('#word').value.toLowerCase(), kind = $('#kind').value;
+  const test = tests[kind] || (c => c.status === kind);
+  const rows = all.filter(c => test(c) && [c.question, c.user, c.via, c.model].join(' ').toLowerCase().includes(word));
+  $('#rows').replaceChildren(...rows.map(c => el('tr', {className: 'item' + (c.id === selected ? ' selected' : ''), onclick: () => open(c.id)},
+    el('td', {textContent: time(c.created_at)}), el('td', {}, el('button', {type: 'button', textContent: c.question})),
+    el('td', {}, c.user, c.via || c.model ? el('div', {}, el('span', {className: 'tag', textContent: c.via || c.model})) : null),
+    el('td', {}, names[c.status] || c.status, c.issues ? el('div', {className: 'flag', textContent: L`要確認 ${c.issues}件`}) : null,
+      c.rating ? el('div', {className: tests.bad(c) ? 'flag' : 'sub', textContent: L`評価: ${tr(c.rating['評価'])}`, title: c.rating['コメント']}) : null))));
+  $('#note').textContent = rows.length ? L`${rows.length}件を表示（新しい順、最大300件から）` : L`当てはまるやり取りはありません。`;
+}
+async function open(id) {
+  selected = id; draw();
+  let c;
+  try { c = await api('/api/admin/chats/' + id); }
+  catch (e) { $('#detail').replaceChildren(el('div', {className: 'warn', textContent: e.message})); return; }
+  if (selected !== id) return;
+  const steps = c.events.map(e => el('div', {className: 'step'},
+    el('span', {className: 'sub', textContent: time(e.at)}), el('b', {textContent: tr(e.kind)}),
+    e.message ? el('div', {className: 'answer', textContent: tr(e.message)}) : null,
+    e.rows !== undefined ? el('div', {textContent: L`${e.rows}行`}) : null,
+    e.conditions?.length ? list(e.conditions) : null,
+    e.issues ? (e.issues.length ? list(e.issues.map(tr)) : el('div', {textContent: L`気になる点なし`})) : null,
+    e.detail ? el('pre', {textContent: e.detail}) : null,
+    e.sql ? el('details', {}, el('summary', {textContent: 'SQL'}), el('pre', {textContent: e.sql})) : null));
+  $('#detail').replaceChildren(el('h2', {textContent: c.question}), el('p', {className: 'sub', textContent: c.user + (c.via ? L`（${c.via}から。回答の文は、つないだAIの側にあり、ここには残りません）` : '')}),
+    ...(c.issues?.length ? [warnBox(c.issues)] : []), ...(c.result ? [resultView(c), extrasView(c) ?? ''] : []),
+    el('h2', {textContent: L`経過`, style: 'margin-top:20px'}), ...steps);
+}
+function semantic(s) {
+  $('#count').textContent = s.proposals.length ? ` ${s.proposals.length}` : '';
+  $('#summary').textContent = s.analyzed_at
+    ? L`${s.summary}（${time(s.analyzed_at)}に${s.analyzed}件を分析。その後の新しいやり取り ${s.new}件）`
+    : L`まだ分析していません。やり取りがたまると、開いたときに自動で分析します。`;
+  const pickTables = (chosen, name) => s.tables.map(t => el('input', {type: 'checkbox', value: t.name, checked: !!chosen?.includes(t.name), ariaLabel: L`${name}に関係する表: ${t.title}`}));
+  const tableRow = boxes => el('div', {className: 'checks'}, ...boxes.map((c, i) => el('label', {}, c, s.tables[i].title)));
+  const chosen = boxes => boxes.filter(c => c.checked).map(c => c.value);
+  $('#proposals').replaceChildren(...s.proposals.map(p => {
+    const data = p.kind === 'データの追加を検討', gone = p.kind === '定義を削除';
+    const now = s.definitions.find(d => d.name === p.name);
+    const text = el('textarea', {value: p.description, maxLength: 1000, rows: 3, ariaLabel: L`${p.name}の定義`});
+    const formula = el('textarea', {value: p.expression || '', maxLength: 500, rows: 2, className: 'code', spellcheck: false, ariaLabel: L`${p.name}の集計式`});
+    const unit = el('select', {ariaLabel: L`${p.name}の単位`}, ...['円', '件', '人', '%', '倍', ''].map(u => el('option', {value: u, textContent: u || L`単位なし`})));
+    unit.value = p.unit || '';
+    const about = pickTables(p.tables, p.name);
+    const problem = el('div', {className: 'warn', hidden: !p.expression_error, textContent: p.expression_error ? L`この式は使えません: ${p.expression_error}` : ''});
+    const act = accept => async e => {
+      e.target.disabled = true;
+      try { semantic(await api('/api/admin/semantic/proposals/' + p.id, data || gone || !accept ? {accept} : {accept, description: text.value, expression: formula.value, unit: unit.value, tables: chosen(about)})); }
+      catch (err) { e.target.disabled = false; problem.hidden = false; problem.textContent = err.message; }
+    };
+    return el('article', {className: 'proposal'},
+      el('span', {className: 'tag', textContent: tr(p.kind)}), el('b', {textContent: p.name}),
+      el('div', {textContent: p.reason}),
+      now && !data ? el('div', {className: 'sub', textContent: L`今の定義: ` + now.description}) : null,
+      data ? el('div', {textContent: p.description}) : gone ? null : text,
+      data || gone ? null : el('div', {className: 'sub', textContent: p.expression
+        ? L`集計式（質問画面とMCPで、AIが使います。上の文を直したら、式も合わせてください）`
+        : L`集計式がありません。このまま採用すると文だけの定義になり、計算はAIが文から考えます。`}),
+      data || gone ? null : el('div', {className: 'formula'}, formula, unit),
+      data || gone ? null : el('div', {}, el('div', {className: 'sub', textContent: L`関係する表（全部を見られる人にだけ、この定義を見せます）`}), tableRow(about)),
+      problem,
+      el('details', {}, el('summary', {textContent: L`根拠のやり取り ${p.evidence.length}件`}),
+        el('ul', {}, ...p.evidence.map(c => el('li', {}, el('button', {type: 'button', className: 'link', textContent: c.question,
+          onclick: () => { tab('log'); open(c.id); scrollTo(0, 0); }}))))),
+      el('div', {className: 'row'}, el('button', {className: 'main', textContent: data ? L`確認した` : gone ? L`削除する` : L`採用する`, onclick: act(true)}),
+        el('button', {textContent: L`見送る`, onclick: act(false)})));
+  }));
+  if (s.analyzed_at && !s.proposals.length) $('#proposals').append(el('p', {textContent: L`判断を待っている提案はありません。`}));
+  $('#definitions').replaceChildren(...s.definitions.flatMap(d => {
+    const boxes = pickTables(d.tables, d.name), titles = s.tables.filter(t => d.tables?.includes(t.name)).map(t => t.title);
+    const save = el('button', {type: 'button', textContent: L`決める`, onclick: () => api('/api/admin/semantic/tables', {name: d.name, tables: chosen(boxes)}).then(semantic).catch(e => { $('#summary').textContent = e.message; })});
+    return [el('dt', {textContent: d.name}), el('dd', {}, d.description, d.expression ? el('code', {textContent: d.expression}) : el('div', {className: 'sub', textContent: L`文だけの定義（計算はAIが文から考えます）`}),
+      el('details', {}, el('summary', {className: titles.length ? 'sub' : 'flag', textContent: titles.length ? L`関係する表: ${titles.join(L`、`)}` : L`関係する表が分かりません。選ぶまで管理者にだけ見せます`}), tableRow(boxes), save))];
+  }));
+  $('#decisions').replaceChildren(...(s.decisions.length ? s.decisions.map(d => el('p', {className: 'sub',
+    textContent: L`${time(d.at)} ${tr(d['判断'])}: ${tr(d['種類'])}「${d.name}」 ${d.description}（${d.by}）`})) : [el('p', {className: 'sub', textContent: L`まだありません。`})]));
+}
+async function analyze() {
+  const button = $('#analyze');
+  button.disabled = true; $('#summary').textContent = L`AIがやり取りを読んでいます。1分ほどかかることがあります…`;
+  try { semantic(await api('/api/admin/semantic/analyze', {})); }
+  catch (e) { $('#summary').textContent = e.message; }
+  button.disabled = false;
+}
+$('#analyze').onclick = analyze;
+api('/api/admin/semantic').then(s => { semantic(s); if (s.due) analyze(); }).catch(e => { $('#summary').textContent = e.message; });
+$('#filter').onsubmit = e => e.preventDefault();
+$('#word').oninput = $('#kind').onchange = draw;
+api('/api/admin/chats').then(data => {
+  all = data;
+  const count = f => all.filter(f).length;
+  $('#stats').replaceChildren(...[[L`質問`, all.length], [L`要確認`, count(tests.flag)], [L`条件を直した`, count(tests.revised)],
+    [L`答えられなかった`, count(c => c.status === 'declined')], [L`失敗`, count(c => c.status === 'failed')],
+    ...['良い', '普通', '悪い'].map(v => [L`評価: ${tr(v)}`, count(c => c.rating?.['評価'] === v)])]
+    .map(([k, v]) => el('div', {}, el('b', {textContent: v}), el('span', {className: 'sub', textContent: k}))));
+  draw();
+}).catch(e => { $('#note').textContent = e.message; });
+api('/api/admin/budget').then(b => { if (b.limit !== null) $('#stats').after(el('p', {className: 'sub', textContent: L`AIの利用額の目安: $${b.spent} / 上限 $${b.limit}（累計。達したら止まります）`})); });
+
+// --- マートと依存関係。元の表 → マート → ダッシュボード
+let web = null, node = '', me = null;
+account.then(found => { me = found; }).catch(() => {});
+const openLineage = () => api('/api/admin/lineage').then(found => { web = found; drawLineage(); }).catch(e => $('#lineage').replaceChildren(el('div', {className: 'warn', textContent: e.message})));
+const users = mart => web.boards.filter(b => b.marts.includes(mart.name));
+function edges() {
+  return [...web.marts.flatMap(m => m.tables.map(t => ['t:' + t, 'm:' + m.name, false])), ...web.boards.flatMap(b => [
+    ...b.marts.map(m => ['m:' + m, 'b:' + b.id, false]), ...b.tables.map(t => ['t:' + t, 'b:' + b.id, true])])];
+}
+// 選んだものから、元の側と使う側へたどる
+function linked(all) {
+  const walk = (from, to) => { const seen = new Set([node]); for (const id of seen) all.forEach(e => { if (e[from] === id) seen.add(e[to]); }); return seen; };
+  return new Set([...walk(0, 1), ...walk(1, 0)]);
+}
+function drawUse() {
+  const EVERY = {'': L`なし`, day: L`毎日`, week: L`毎週`, month: L`毎月`}, calm = ['使われている', '止めない', 'まだ開かれていない'];
+  const send = (b, action, reason = '') => api(`/api/admin/boards/${b.id}/upkeep`, {action, reason}).then(found => { web = found; $('#upkeep-note').replaceChildren(); drawLineage(); })
+    .catch(e => $('#upkeep-note').replaceChildren(el('div', {className: 'warn', textContent: e.message})));
+  const link = (text, onclick) => el('button', {type: 'button', className: 'link', textContent: text, onclick});
+  const keep = (b, cell) => {  // 止めない理由を残す。あとで見直す人が判断できるように
+    const why = el('input', {maxLength: 100, required: true, placeholder: L`例: 決算で年に1回使う`, ariaLabel: L`止めない理由`}), form = el('form', {}, why, el('button', {textContent: L`決める`}));
+    form.onsubmit = e => { e.preventDefault(); send(b, 'pin', why.value); };
+    cell.replaceChildren(form); why.focus();
+  };
+  $('#boards-use').replaceChildren(...web.boards.map(b => {
+    const actions = el('td');
+    actions.append(...(b.stop_at ? [link(L`予告を取り消す`, () => send(b, 'cancel'))] : b.schedule.every && !b.pinned ? [link(L`停止を予告`, () => send(b, 'notice'))] : []),
+      b.pinned ? link(L`「止めない」をやめる`, () => send(b, 'unpin')) : link(L`止めない`, () => keep(b, actions)));
+    return el('tr', {}, el('td', {textContent: b.title}), el('td', {}, el('span', {className: calm.includes(b.state) ? '' : 'flag', textContent: tr(b.state)}),
+        b.stop_at ? el('div', {className: 'sub', textContent: L`${clock(b.stop_at)} に停止`}) : null, b.pinned ? el('div', {className: 'sub', textContent: b.pinned}) : null),
+      el('td', {className: 'num', textContent: b.viewers.length, title: b.viewers.join('\n')}), el('td', {textContent: b.seen_at || L`まだ`}), el('td', {textContent: EVERY[b.schedule.every]}),
+      el('td', {}, b.owner, b.orphan ? el('div', {className: 'flag', textContent: L`作った人がもういない`}) : null), actions);
+  }));
+}
+function drawLineage() {
+  drawUse();
+  const all = edges(), on = node ? linked(all) : null, choose = id => () => { node = node === id ? '' : id; drawLineage(); };
+  $('#marts').replaceChildren(...(web.marts.length ? web.marts.map(m => el('tr', {className: 'item' + (node === 'm:' + m.name ? ' selected' : ''), onclick: choose('m:' + m.name)},
+    el('td', {}, el('button', {type: 'button', textContent: m.name}), m.error ? el('div', {className: 'flag', textContent: L`更新に失敗`}) : null), el('td', {textContent: m.description}), el('td', {textContent: m.tables.join(L`、`)}),
+    el('td', {className: 'num'}, users(m).length ? String(users(m).length) : el('span', {className: 'flag', textContent: L`使われていない`})),
+    el('td', {className: 'num', textContent: new Set(users(m).flatMap(b => b.viewers)).size}),
+    el('td', {className: 'num', textContent: m.rows.toLocaleString('ja-JP')}), el('td', {textContent: clock(m.built_at)}), el('td', {textContent: m.owner})))
+    : [el('tr', {}, el('td', {colSpan: 8, className: 'sub', textContent: L`まだありません。ダッシュボードを作るときに、必要なら提案されます。`}))]));
+  const box = (id, name, about, flag) => el('button', {type: 'button', id, className: 'node' + (on && !on.has(id) ? ' off' : ''), ariaPressed: String(node === id), onclick: choose(id)},
+    el('b', {textContent: name}), el('span', {textContent: about}), flag ? el('span', {className: 'flag', textContent: flag}) : null);
+  const column = (title, items) => el('div', {}, el('h3', {textContent: title}), ...(items.length ? items : [el('p', {className: 'sub', textContent: L`まだありません。`})]));
+  const lines = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), area = $('#lineage');
+  area.replaceChildren(lines, column(L`元の表`, web.tables.map(t => box('t:' + t.name, t.title, t.name))),
+    column(L`マート`, web.marts.map(m => box('m:' + m.name, m.name, L`${m.rows.toLocaleString('ja-JP')}行`, m.error ? L`更新に失敗` : users(m).length ? '' : L`使われていない`))),
+    column(L`ダッシュボード`, web.boards.map(b => box('b:' + b.id, b.title, L`${b.owner}　部品${b.panels}個`, b.orphan ? L`作った人がもういない` : b.problems.length ? L`更新に失敗` : ''))));
+  const at = area.getBoundingClientRect();
+  if (!at.width) return;
+  lines.setAttribute('viewBox', `0 0 ${at.width} ${at.height}`);
+  for (const [from, to, direct] of all) {
+    const a = document.getElementById(from)?.getBoundingClientRect(), b = document.getElementById(to)?.getBoundingClientRect();
+    if (!a || !b) continue;
+    const x1 = a.right - at.left, y1 = a.top + a.height / 2 - at.top, x2 = b.left - at.left, y2 = b.top + b.height / 2 - at.top, bend = (x2 - x1) / 2;
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', `M${x1},${y1} C${x1 + bend},${y1} ${x2 - bend},${y2} ${x2},${y2}`);
+    path.setAttribute('class', (direct ? 'direct' : '') + (on ? (on.has(from) && on.has(to) ? ' on' : ' off') : ''));
+    lines.append(path);
+  }
+  drawNode();
+}
+function drawNode() {
+  const [kind, id] = [node[0], node.slice(2)], place = $('#node'), row = (k, v) => [el('dt', {textContent: k}), el('dd', {}, v)];
+  place.hidden = !node;
+  const owner = (kind, key) => me?.login || me?.user !== 'local-user' ? el('details', {}, el('summary', {textContent: L`オーナーを移す`}), ownerForm(`/api/${kind}/${key}`, openLineage)) : null;
+  if (kind === 'm') {
+    const m = web.marts.find(m => m.name === id), who = users(m), note = el('span', {className: 'sub'});
+    const remove = el('button', {type: 'button', textContent: L`このマートを消す`, disabled: who.length + m.in_trash > 0});
+    remove.onclick = () => {
+      if (!remove.dataset.sure) { remove.dataset.sure = 1; remove.textContent = L`本当に消す`; return; }
+      api(`/api/marts/${m.name}/delete`, {}).then(() => { node = ''; openLineage(); }).catch(e => { note.textContent = e.message; });
+    };
+    place.replaceChildren(el('h2', {textContent: m.name}), el('dl', {}, ...row(L`1行が何か、使い道`, m.description), ...row(L`1行を決める列`, m.grain.join(L`、`) || L`全体で1行`),
+      ...row(L`足してはいけない列（元の表の印とSQLから自動で判定）`, Object.entries(m.marks).map(([c, why]) => L`${c}（${tr(why)}）`).join(L`、`) || L`なし`),
+      ...row(L`止めると見られなくなるダッシュボード`, who.map(b => b.title).join(L`、`) || L`なし`), ...(m.error ? row(L`更新に失敗した理由`, m.error) : [])),
+      sqlBox(m.sql), el('div', {className: 'row'}, remove, who.length + m.in_trash ? el('span', {className: 'sub', textContent: m.in_trash ? L`ごみ箱の中の${m.in_trash}個を含めて、使われている間は消せません。` : L`使われている間は消せません。`}) : note), owner('marts', m.name));
+  } else if (kind === 'b') {
+    const b = web.boards.find(b => b.id === id);
+    const drop = sure(L`ごみ箱に入れる`, L`本当に入れる（30日間は戻せます）`, () => api(`/api/boards/${b.id}/delete`, {}).then(() => { node = ''; openLineage(); }).catch(e => drop.after(el('div', {className: 'warn', textContent: e.message}))));
+    place.replaceChildren(el('h2', {textContent: b.title}), el('dl', {}, ...row(L`オーナー`, b.owner), ...row(L`共有`, L`${b.reach.people}人、${b.reach.groups}個のグループ` + (b.reach.everyone ? L`、ログインできる全員` : '')), ...row(L`最後の集計`, b.refreshed_at ? clock(b.refreshed_at) : L`まだ`),
+      ...row(L`次の定期更新`, b.next_at ? clock(b.next_at) : L`なし`), ...row(L`使っているマート`, b.marts.join(L`、`) || L`なし`), ...row(L`直接読んでいる元の表`, b.tables.join(L`、`) || L`なし`)),
+      ...(b.problems.length ? [warnBox(b.problems)] : []), drop, owner('boards', b.id) ?? '');
+  } else if (kind === 't') {
+    const on = linked(edges()), names = [...web.marts.filter(m => on.has('m:' + m.name)).map(m => m.name), ...web.boards.filter(b => on.has('b:' + b.id)).map(b => b.title)];
+    place.replaceChildren(el('h2', {textContent: id}), el('dl', {}, ...row(L`この表を変えると影響するもの`, names.join(L`、`) || L`なし`)));
+  }
+}
+addEventListener('resize', () => { if (web && !$('#tab-lineage').hidden) drawLineage(); });
+
+const madeLink = (who, link) => $('#made').replaceChildren(linkBox(who, link));
+let readGroups = () => {};
+const usersError = e => $('#made').replaceChildren(el('div', {className: 'warn', textContent: e.message}));
+function people(users) {
+  $('#people').replaceChildren(...users.map(u => {
+    const remove = el('button', {type: 'button', className: 'link', textContent: L`削除`});
+    remove.onclick = () => {
+      if (!remove.dataset.sure) { remove.dataset.sure = 1; remove.textContent = L`本当に削除する`; return; }
+      api('/api/admin/users/delete', {email: u.email}).then(left => { $('#made').replaceChildren(); people(left); readGroups(); }).catch(usersError);
+    };
+    const from = u.unchecked ? el('div', {}, el('span', {className: 'flag', textContent: L`${u.unchecked} さんの招待。まだ確認していません`}), ' ', el('button', {type: 'button', className: 'link', textContent: L`本人と確かめた`,
+      onclick: () => api('/api/admin/users/confirm', {email: u.email}).then(all => { people(all); readGroups(); }).catch(usersError)}))
+      : u.invited_by ? el('div', {className: 'sub', textContent: L`${u.invited_by} さんの招待`}) : null;
+    return el('tr', {}, el('td', {}, u.email, from), el('td', {textContent: u.role === 'admin' ? L`管理者` : L`利用者`}),
+      el('td', {textContent: {password: L`パスワード`, google: 'Google', microsoft: 'Microsoft'}[u.method]}), el('td', {textContent: time(u.created_at)}),
+      el('td', {}, el('button', {type: 'button', className: 'link', textContent: L`再設定リンクを作る`,
+        onclick: () => api('/api/admin/users/reset', {email: u.email}).then(link => madeLink(u.email, link)).catch(usersError)}), remove));
+  }));
+}
+$('#invite').onsubmit = e => {
+  e.preventDefault();
+  const email = $('#invite-email').value;
+  api('/api/admin/users/invite', {email, role: $('#invite-role').value}).then(link => { madeLink(email, link); e.target.reset(); }).catch(usersError);
+};
+account.then(me => {
+  if (!me.login) return;
+  tabs.find(t => t.dataset.tab === 'people').hidden = false;
+  api('/api/admin/users').then(people).catch(usersError);
+  readGroups = groupPanel($('#groups'));
+}).catch(() => {});
+</script></body></html>
